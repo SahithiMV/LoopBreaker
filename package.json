@@ -1,20 +1,34 @@
 {
   "name": "loopbreaker",
   "displayName": "LoopBreaker",
-  "description": "Detect repeated failed fix loops and highlight changes likely causing breaks.",
+  "description": "Detect repeated fix loops and highlight recent edits likely causing breaks.",
   "version": "0.1.0",
-  "publisher": "your-name",
-  "engines": { "vscode": "^1.70.0" },
+  "publisher": "your-publisher-id",
+  "categories": ["Other"],
+  "repository": { "type": "git", "url": "https://github.com/<you>/loopbreaker.git" },
+  "bugs": { "url": "https://github.com/<you>/loopbreaker/issues" },
+  "homepage": "https://github.com/<you>/loopbreaker",
+  "icon": "images/icon.png",
+  "galleryBanner": { "color": "#111827", "theme": "dark" },
+  "license": "MIT",
+  "engines": { "vscode": "^1.90.0" },
   "activationEvents": [
     "onStartupFinished",
     "onCommand:loopbreaker.openPanel",
-    "onCommand:loopbreaker.analyzeLastBreak"
+    "onCommand:loopbreaker.analyzeLastBreak",
+    "onCommand:loopbreaker.clearHighlights",
+    "onCommand:loopbreaker.statusMenu"
   ],
   "main": "./out/extension.js",
   "contributes": {
     "commands": [
       { "command": "loopbreaker.openPanel", "title": "LoopBreaker: Open Panel" },
-      { "command": "loopbreaker.analyzeLastBreak", "title": "LoopBreaker: Analyze Last Break" }
+      { "command": "loopbreaker.analyzeLastBreak", "title": "LoopBreaker: Analyze All Breaks" },
+      { "command": "loopbreaker.clearHighlights", "title": "LoopBreaker: Clear Highlights" },
+      { "command": "loopbreaker.statusMenu", "title": "LoopBreaker: Status Menu" }
+    ],
+    "keybindings": [
+      { "command": "loopbreaker.clearHighlights", "key": "escape", "when": "editorTextFocus" }
     ],
     "configuration": {
       "title": "LoopBreaker",
@@ -33,6 +47,13 @@
           "type": "boolean",
           "default": true,
           "description": "Normalize whitespace/comments when hashing edits."
+        },
+        "loopbreaker.highlightPadLines": {
+          "type": "number",
+          "default": 3,
+          "minimum": 0,
+          "maximum": 20,
+          "description": "Extra lines above/below the diagnostic when highlighting suspects."
         }
       }
     }
@@ -44,8 +65,7 @@
   },
   "devDependencies": {
     "@types/node": "^20.12.7",
-    "typescript": "^5.4.0",
-    "vsce": "^3.0.0",
-    "vscode": "^1.1.41"
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.4.0"
   }
 }

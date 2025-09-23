@@ -3,6 +3,13 @@ import { createHash } from 'crypto';
 import { EditSignature, LoopWarning, SuspectHunk } from './types';
 
 export class LoopTracker {
+  private decoration = vscode.window.createTextEditorDecorationType({
+    isWholeLine: true,
+    border: '1px solid',
+    overviewRulerColor: new vscode.ThemeColor('editorOverviewRuler.warningForeground'),
+    overviewRulerLane: vscode.OverviewRulerLane.Center
+  });
+
   private edits: EditSignature[] = [];
   private suspects: SuspectHunk[] = [];
   private cfg: vscode.WorkspaceConfiguration;
@@ -14,7 +21,7 @@ export class LoopTracker {
   public captureEditFromDocument(doc: vscode.TextDocument, cursorLine?: number) {
     if (doc.isUntitled) return;
     const text = doc.getText();
-    const block = this.extractBlock(text, cursorLine);
+    const block = this.extractBlock(text, cursorLine, doc.languageId);
     const normalized = this.normalize(block.content);
     const hash = createHash('sha1').update(normalized).digest('hex');
 
@@ -31,14 +38,19 @@ export class LoopTracker {
     this.panelEmitter.fire();
   }
 
-  public checkForLoops(): LoopWarning[] {
+  public checkForLoops(opts?: { onlyForFiles?: Set<string>, withinMs?: number }): LoopWarning[] {
     const windowSec = this.cfg.get<number>('maxWindowSeconds', 900);
     const minRepeats = this.cfg.get<number>('minRepeats', 3);
-    const now = Date.now(), windowStart = now - windowSec * 1000;
+    const now = Date.now();
+    const windowStart = now - windowSec * 1000;
+    const onlyForFiles = opts?.onlyForFiles;
+    const recentCutoff = typeof opts?.withinMs === 'number' ? now - opts!.withinMs! : windowStart;
 
     const keyGroups = new Map<string, EditSignature[]>();
     for (const e of this.edits) {
       if (e.timestamp < windowStart) continue;
+      if (onlyForFiles && !onlyForFiles.has(e.file)) continue;
+      if (e.timestamp < recentCutoff) continue;
       const k = `${e.file}::${e.blockKey}::${e.hash}`;
       const cur = keyGroups.get(k) || [];
       cur.push(e);
@@ -58,7 +70,7 @@ export class LoopTracker {
 
     if (warnings.length) {
       vscode.window.showWarningMessage(
-        `LoopBreaker: You may be retrying the same fix (${warnings.length} hotspot${warnings.length>1?'s':''}).`,
+        `LoopBreaker: You may be retrying the same fix (${warnings.length} hotspot${warnings.length>1 ? 's' : ''}).`,
         'Open Panel'
       ).then(choice => { if (choice === 'Open Panel') vscode.commands.executeCommand('loopbreaker.openPanel'); });
     }
@@ -69,51 +81,79 @@ export class LoopTracker {
     this.suspects = hunks;
     this.panelEmitter.fire();
 
+    // Group hunks by file
+    const hunksByFile = new Map<string, SuspectHunk[]>();
     for (const h of hunks) {
-      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(h.file));
-      const ed = await vscode.window.showTextDocument(doc, { preview: false });
-      const range = new vscode.Range(h.startLine, 0, h.endLine, 0);
-      ed.revealRange(range, vscode.TextEditorRevealType.InCenter);
-      ed.setDecorations(this.decorationType(), [range]);
+      const arr = hunksByFile.get(h.file) ?? [];
+      arr.push(h);
+      hunksByFile.set(h.file, arr);
+    }
+
+    // Apply highlights per editor, replacing previous ranges
+    for (const [file, fileHunks] of hunksByFile) {
+      const ed = vscode.window.visibleTextEditors.find(e => e.document.uri.fsPath === file)
+        ?? await vscode.window.showTextDocument(vscode.Uri.file(file), { preview: false });
+
+      const lastLine = ed.document.lineCount - 1;
+      const ranges = fileHunks.map(h => {
+        const start = Math.max(0, Math.min(h.startLine, lastLine));
+        const end = Math.max(0, Math.min(h.endLine, lastLine));
+        return new vscode.Range(start, 0, end, 0);
+      });
+
+      if (ranges[0]) ed.revealRange(ranges[0], vscode.TextEditorRevealType.InCenter);
+      ed.setDecorations(this.decoration, ranges);
+    }
+
+    // Clear decorations for open editors not in current suspects
+    for (const ed of vscode.window.visibleTextEditors) {
+      if (!hunksByFile.has(ed.document.uri.fsPath)) {
+        ed.setDecorations(this.decoration, []);
+      }
     }
   }
 
-  private decorationType() {
-    return vscode.window.createTextEditorDecorationType({
-      isWholeLine: true,
-      outline: '1px solid',
-      overviewRulerColor: new vscode.ThemeColor('editorOverviewRuler.warningForeground'),
-      overviewRulerLane: vscode.OverviewRulerLane.Center
-    });
-  }
-
-  private extractBlock(text: string, cursorLine?: number) {
+  private extractBlock(text: string, cursorLine?: number, langId?: string) {
     const lines = text.split(/\r?\n/);
     const total = lines.length;
     const cur = typeof cursorLine === 'number' ? cursorLine : 0;
-  
-    // Try to find a nearby function/class/arrow assignment above the cursor.
+
+    let startRegex: RegExp;
+    if (langId === 'python') {
+      startRegex = /^\s*(def|class)\s+\w+/;
+    } else {
+      startRegex = /(function\s+\w+|class\s+\w+|\w+\s*=\s*\([^)]*\)\s*=>)/;
+    }
+
+    // Find block start
     let start = cur;
-    const startRegex = /(function\s+\w+|class\s+\w+|\w+\s*=\s*\([^)]*\)\s*=>)/;
     let foundSymbol = false;
     for (let i = cur; i >= 0; i--) {
       if (startRegex.test(lines[i])) { start = i; foundSymbol = true; break; }
     }
-  
-    let end = Math.min(total - 1, start + 300);
-    if (foundSymbol) {
+
+    // Find block end
+    let end = Math.min(total - 1, start + 200);
+    if (langId === 'python' && foundSymbol) {
+      const indent = (lines[start].match(/^\s*/) || [''])[0].length;
+      for (let i = start + 1; i < total; i++) {
+        const ind = (lines[i].match(/^\s*/) || [''])[0].length;
+        if (/^\s*(def|class)\s+\w+/.test(lines[i]) && ind <= indent) { end = i - 1; break; }
+      }
+    } else if (foundSymbol) {
       for (let i = start + 1; i < total; i++) {
         if (/^\}/.test(lines[i])) { end = i; break; }
       }
     } else {
-      // Fallback: a tight window around the cursor, not the whole file
-      const PAD = 20;
+      const PAD = 12; // fallback small window
       start = Math.max(0, cur - PAD);
-      end   = Math.min(total - 1, cur + PAD);
+      end = Math.min(total - 1, cur + PAD);
     }
-  
+
     const content = lines.slice(start, end + 1).join('\n');
-    const keyMatch = foundSymbol ? lines[start]?.match(/(function|class)\s+(\w+)/) : null;
+    const keyMatch = (langId === 'python')
+      ? lines[start]?.match(/^\s*(def|class)\s+(\w+)/)
+      : lines[start]?.match(/(function|class)\s+(\w+)/);
     const key = keyMatch ? `${keyMatch[2]}@${start}` : `range@${start}-${end}`;
     return { content, key, startLine: start, endLine: end };
   }
